@@ -1669,6 +1669,7 @@ async function translateSnippetUpstream(
     const gtxUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${sourceLang}&tl=${targetLang}&dt=t&q=${encodeURIComponent(snippet)}`;
     const gRes = await fetch(gtxUrl, {
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+      signal: AbortSignal.timeout(4500),
     });
     if (gRes.ok) {
       const gJson = (await gRes.json()) as unknown;
@@ -1681,6 +1682,23 @@ async function translateSnippetUpstream(
       }
     }
   } catch {
+    // fallback below
+  }
+
+  // Secondary: VoicePilot HTTPS translate-batch service (reliable when Google gtx rate-limits server IP)
+  try {
+    const vpRes = await fetch('https://fyp-2jte.vercel.app/api/translate-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetLang, messages: [{ id: '0', text: snippet }] }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (vpRes.ok) {
+      const vpJson = (await vpRes.json()) as { messages?: Array<{ text?: string }> };
+      const out = vpJson?.messages?.[0]?.text?.trim();
+      if (out) return out;
+    }
+  } catch {
     // fallback to MyMemory below
   }
 
@@ -1688,7 +1706,7 @@ async function translateSnippetUpstream(
   try {
     const langPair = `${sourceLang}|${targetLang}`;
     const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(snippet)}&langpair=${encodeURIComponent(langPair)}`;
-    const upstream = await fetch(url);
+    const upstream = await fetch(url, { signal: AbortSignal.timeout(5000) });
     if (upstream.ok) {
       const json = (await upstream.json()) as {
         responseStatus?: number;

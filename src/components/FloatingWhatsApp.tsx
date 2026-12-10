@@ -602,6 +602,18 @@ function cacheTtsAudio(key: string, entry: CachedTtsAudio): CachedTtsAudio {
   return entry;
 }
 
+let bypassVpTtsPatch = false;
+
+async function fetchWithTimeout(input: RequestInfo | URL, init: RequestInit | undefined, ms = 5500): Promise<Response> {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+  try {
+    return await fetch(input, ctrl ? { ...init, signal: ctrl.signal } : init);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function getOrFetchTtsBuffer(chunk: SpeechChunk, preferWav = false): Promise<CachedTtsAudio | null> {
   const format = preferWav ? 'wav' : 'mp3';
   const key = `${chunk.lang}:${format}:${chunk.text}`;
@@ -614,14 +626,18 @@ function getOrFetchTtsBuffer(chunk: SpeechChunk, preferWav = false): Promise<Cac
   const getUrl = `/api/tts?lang=${chunk.lang}&format=${format}&text=${encodeURIComponent(chunk.text)}`;
   const promise = (async () => {
     try {
-      // Primary: compact JSON POST /api/tts -> ~25KB MP3 (or PCM WAV when requested)
+      // Primary: same-origin compact JSON POST /api/tts -> ~25KB MP3 (or PCM WAV when requested)
       try {
-        const postRes = await fetch('/api/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'same-origin',
-          body: JSON.stringify({ text: chunk.text, lang: chunk.lang, format }),
-        });
+        const postRes = await fetchWithTimeout(
+          '/api/tts',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ text: chunk.text, lang: chunk.lang, format }),
+          },
+          5000
+        );
         if (postRes.ok) {
           const json = (await postRes.json()) as { audioBase64?: string; mimeType?: string };
           if (json?.audioBase64 && json.audioBase64.length >= 160) {
@@ -640,8 +656,45 @@ function getOrFetchTtsBuffer(chunk: SpeechChunk, preferWav = false): Promise<Cac
         lastTtsDiag = 'post-err';
       }
 
-      // Secondary: GET /api/tts binary
-      const res = await fetch(getUrl, { credentials: 'same-origin' });
+      // Secondary: CORS-enabled VoicePilot HTTPS TTS endpoint (works even on static CDN/Vercel deployments)
+      if (!preferWav) {
+        try {
+          bypassVpTtsPatch = true;
+          const vpRes = await fetchWithTimeout(
+            'https://fyp-2jte.vercel.app/api/tts',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: chunk.text,
+                language: chunk.lang === 'ur' ? 'Urdu' : 'English',
+              }),
+            },
+            6500
+          );
+          if (vpRes.ok) {
+            const vpJson = (await vpRes.json()) as { audioBase64?: string; mimeType?: string };
+            if (vpJson?.audioBase64 && vpJson.audioBase64.length >= 160) {
+              const mime = vpJson.mimeType || 'audio/mpeg';
+              const arrayBuffer = base64ToArrayBuffer(vpJson.audioBase64);
+              if (arrayBuffer.byteLength >= 128) {
+                const dataUri = `data:${mime};base64,${vpJson.audioBase64}`;
+                return cacheTtsAudio(key, { arrayBuffer, dataUri, mimeType: mime });
+              }
+            }
+            lastTtsDiag = 'vp-empty';
+          } else {
+            lastTtsDiag = `vp-${vpRes.status}`;
+          }
+        } catch {
+          lastTtsDiag = 'vp-err';
+        } finally {
+          bypassVpTtsPatch = false;
+        }
+      }
+
+      // Tertiary: same-origin GET /api/tts binary
+      const res = await fetchWithTimeout(getUrl, { credentials: 'same-origin' }, 5000);
       if (!res.ok) {
         lastTtsDiag = `get-${res.status}`;
         return null;
@@ -669,6 +722,7 @@ function getOrFetchTtsBuffer(chunk: SpeechChunk, preferWav = false): Promise<Cac
       lastTtsDiag = 'fetch-err';
       return null;
     } finally {
+      bypassVpTtsPatch = false;
       clientTtsInflight.delete(key);
     }
   })();
@@ -725,6 +779,12 @@ function unlockTtsPlayback(withSilentPrime = false) {
       } catch {
         // ignore
       }
+      // Pre-decode cached audio buffers in the background once AudioContext is available
+      clientTtsResolved.forEach((entry) => {
+        if (!entry.decodedBuffer) {
+          tryPreDecodeEntry(entry);
+        }
+      });
     }
     const domAudio = getOrCreateSharedDomAudio() || sharedTtsAudio || new Audio();
     sharedTtsAudio = domAudio;
@@ -902,11 +962,15 @@ function playViaHtmlAudioSync(
     activeTtsAudio = audio;
 
     let settled = false;
+    let loadWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
     let safetyTimer: ReturnType<typeof setTimeout> | null = null;
     const finish = (result: 'ok' | 'blocked' | 'error') => {
       if (settled) return;
       settled = true;
+      if (loadWatchdogTimer) clearTimeout(loadWatchdogTimer);
       if (safetyTimer) clearTimeout(safetyTimer);
+      audio.onplaying = null;
+      audio.onloadeddata = null;
       audio.onended = null;
       audio.onerror = null;
       if (activeAudioResolver === finish) {
@@ -926,10 +990,23 @@ function playViaHtmlAudioSync(
       resolve(result);
     };
 
+    const clearLoadWatchdog = () => {
+      if (loadWatchdogTimer) {
+        clearTimeout(loadWatchdogTimer);
+        loadWatchdogTimer = null;
+      }
+    };
+    loadWatchdogTimer = setTimeout(() => {
+      if (!settled && audio.readyState === 0 && audio.paused) {
+        finish('error');
+      }
+    }, 3500);
     safetyTimer = setTimeout(() => finish('error'), 18000);
     activeAudioResolver = finish;
 
     // Detach prior handlers cleanly before setting src (no audio.load() call so Chrome never aborts play())
+    audio.onplaying = null;
+    audio.onloadeddata = null;
     audio.onended = null;
     audio.onerror = null;
     if (!useFresh) {
@@ -947,6 +1024,8 @@ function playViaHtmlAudioSync(
       audio.removeAttribute('referrerpolicy');
     }
     audio.src = url;
+    audio.onloadeddata = clearLoadWatchdog;
+    audio.onplaying = clearLoadWatchdog;
     audio.onended = () => finish('ok');
     audio.onerror = () => finish('error');
 
@@ -1598,6 +1677,7 @@ function renderBulletBubble(
 ) {
   b.dataset.speakText = speakContent;
   b.dataset.speakLang = targetLang;
+  b.setAttribute('dir', targetLang === 'ur' ? 'rtl' : 'ltr');
   b.innerHTML = '';
 
   const listEl = document.createElement('div');
@@ -1682,21 +1762,91 @@ async function lookupLocalOrder(orderNumberQuery: string): Promise<TrackedOrderR
 }
 
 async function translateTextForMode(text: string, targetLang: WidgetLang): Promise<string> {
+  const isTranslatedToTarget = (candidate: string) => {
+    const clean = candidate.trim();
+    if (!clean) return false;
+    if (targetLang === 'ur') {
+      return /[\u0600-\u06FF]/.test(clean);
+    }
+    return !/[\u0600-\u06FF]/.test(clean) && /[A-Za-z]/.test(clean);
+  };
+
+  // Primary: same-origin /api/translate (Express & Vercel serverless)
   try {
-    const res = await fetch('/api/translate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, to: targetLang }),
-    });
+    const res = await fetchWithTimeout(
+      '/api/translate',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, to: targetLang }),
+      },
+      5000
+    );
     if (res.ok) {
-      const data = (await res.json()) as { translatedText?: string };
-      if (data?.translatedText?.trim()) {
-        return data.translatedText.trim();
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('json')) {
+        const data = (await res.json()) as { translatedText?: string };
+        if (data?.translatedText && isTranslatedToTarget(data.translatedText)) {
+          return data.translatedText.trim();
+        }
       }
     }
   } catch {
-    // ignore translation errors and return original
+    // fallback below
   }
+
+  // Secondary: CORS VoicePilot translate-batch API (works even on static CDN hosting)
+  try {
+    const rawLines = text
+      .split(/\n+/)
+      .map((l) => l.replace(/^[•●▪▸‣⁃\-*]+\s*/, '').trim())
+      .filter(Boolean);
+    const messages = (rawLines.length > 0 ? rawLines : [text]).map((t, idx) => ({
+      id: String(idx),
+      text: t.slice(0, 480),
+    }));
+    const vpRes = await fetchWithTimeout(
+      'https://fyp-2jte.vercel.app/api/translate-batch',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetLang, messages }),
+      },
+      6000
+    );
+    if (vpRes.ok) {
+      const vpJson = (await vpRes.json()) as { messages?: Array<{ id?: string; text?: string }> };
+      if (Array.isArray(vpJson?.messages) && vpJson.messages.length > 0) {
+        const joined = vpJson.messages
+          .map((m) => (m?.text || '').trim())
+          .filter(Boolean)
+          .join('\n');
+        if (joined && isTranslatedToTarget(joined)) return joined;
+      }
+    }
+  } catch {
+    // fallback to MyMemory below
+  }
+
+  // Tertiary: MyMemory CORS translation API
+  try {
+    const srcLang = targetLang === 'ur' ? 'en' : 'ur';
+    const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text.slice(0, 480))}&langpair=${encodeURIComponent(`${srcLang}|${targetLang}`)}`;
+    const mRes = await fetchWithTimeout(url, undefined, 5000);
+    if (mRes.ok) {
+      const mJson = (await mRes.json()) as {
+        responseStatus?: number;
+        responseData?: { translatedText?: string };
+      };
+      const out = mJson?.responseData?.translatedText?.trim();
+      if (mJson?.responseStatus === 200 && out && !/MYMEMORY WARNING/i.test(out) && isTranslatedToTarget(out)) {
+        return out;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
   return text;
 }
 
@@ -1844,49 +1994,138 @@ const CHIP_QUERY_TRANSLATIONS: Record<string, { ur: string; en: string }> = {
   },
 };
 
+const PERSISTENT_QUICK_CHIPS: Array<{
+  id: string;
+  urLabel: string;
+  enLabel: string;
+  urQuery: string;
+  enQuery: string;
+}> = [
+  {
+    id: 'vp-quick-track',
+    urLabel: '📦 آرڈر ٹریک',
+    enLabel: '📦 Track order',
+    urQuery: 'میرا آرڈر کہاں ہے؟',
+    enQuery: 'Where is my order?',
+  },
+  {
+    id: 'vp-quick-returns',
+    urLabel: '↩️ ریٹرن',
+    enLabel: '↩️ Returns',
+    urQuery: 'آپ کی ریٹرن پالیسی کیا ہے؟',
+    enQuery: 'What is your return policy?',
+  },
+  {
+    id: 'vp-quick-delivery',
+    urLabel: '🚚 ڈیلیوری',
+    enLabel: '🚚 Delivery',
+    urQuery: 'ڈیلیوری میں کتنے دن لگتے ہیں؟',
+    enQuery: 'How long does delivery take?',
+  },
+  {
+    id: 'vp-quick-complaint',
+    urLabel: '⚠️ شکایت',
+    enLabel: '⚠️ Complaint',
+    urQuery: 'میں شکایت درج کرانا چاہتا ہوں',
+    enQuery: 'I want to make a complaint',
+  },
+  {
+    id: 'vp-cod-chip',
+    urLabel: '💵 COD اور چارجز',
+    enLabel: '💵 COD & Charges',
+    urQuery: 'کیش آن ڈیلیوری اور چارجز کیا ہیں؟',
+    enQuery: 'What are the COD and delivery charges?',
+  },
+];
+
+function dispatchQuickChipQuery(shadowRoot: ShadowRoot, urQuery: string, enQuery: string) {
+  unlockTtsPlayback(true);
+  const activeNow = getActiveWidgetLang(shadowRoot);
+  const query = activeNow === 'ur' ? urQuery : enQuery;
+  const inputEl = shadowRoot.getElementById('in') as HTMLInputElement | null;
+  const formEl = shadowRoot.getElementById('form') as HTMLFormElement | null;
+  if (inputEl && formEl) {
+    inputEl.value = query;
+    formEl.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  }
+}
+
 function syncCodChip(shadowRoot: ShadowRoot) {
   const chipsEl = shadowRoot.getElementById('chips');
-  if (!chipsEl) return;
+  if (!chipsEl || chipsEl.dataset.vpSyncing === '1') return;
 
-  const nativeChipCount = chipsEl.querySelectorAll('.chip:not(#vp-cod-chip)').length;
-  const existing = shadowRoot.getElementById('vp-cod-chip') as HTMLButtonElement | null;
+  chipsEl.dataset.vpSyncing = '1';
+  try {
+    const targetLang = getActiveWidgetLang(shadowRoot);
+    chipsEl.setAttribute('dir', targetLang === 'ur' ? 'rtl' : 'ltr');
 
-  if (nativeChipCount === 0) {
-    if (existing) existing.remove();
-    return;
-  }
+    const nativeChipCount = chipsEl.querySelectorAll('.chip:not([data-zaplix-chip="1"])').length;
 
-  const targetLang = getActiveWidgetLang(shadowRoot);
-  const label = targetLang === 'ur' ? '💵 COD اور چارجز' : '💵 COD & Charges';
+    if (nativeChipCount > 0) {
+      // Initial welcome state: remove duplicated persistent chips (first 4) and ensure COD & Charges chip is appended
+      chipsEl.classList.remove('vp-chips-compact');
+      chipsEl.querySelectorAll('.chip[data-zaplix-persistent="1"]').forEach((el) => el.remove());
 
-  if (existing) {
-    if (existing.textContent !== label) {
-      existing.textContent = label;
+      const codDef = PERSISTENT_QUICK_CHIPS[PERSISTENT_QUICK_CHIPS.length - 1];
+      const existingCod = shadowRoot.getElementById(codDef.id) as HTMLButtonElement | null;
+      const codLabel = targetLang === 'ur' ? codDef.urLabel : codDef.enLabel;
+
+      if (existingCod) {
+        if (existingCod.textContent !== codLabel) {
+          existingCod.textContent = codLabel;
+        }
+      } else {
+        const btn = document.createElement('button');
+        btn.id = codDef.id;
+        btn.type = 'button';
+        btn.className = 'chip';
+        btn.setAttribute('data-zaplix-chip', '1');
+        btn.textContent = codLabel;
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          dispatchQuickChipQuery(shadowRoot, codDef.urQuery, codDef.enQuery);
+        });
+        chipsEl.appendChild(btn);
+      }
+      return;
     }
-    return;
-  }
 
-  const btn = document.createElement('button');
-  btn.id = 'vp-cod-chip';
-  btn.type = 'button';
-  btn.className = 'chip';
-  btn.textContent = label;
-  btn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    unlockTtsPlayback(true);
-    const activeNow = getActiveWidgetLang(shadowRoot);
-    const query =
-      activeNow === 'ur'
-        ? 'کیش آن ڈیلیوری اور چارجز کیا ہیں؟'
-        : 'What are the COD and delivery charges?';
-    const inputEl = shadowRoot.getElementById('in') as HTMLInputElement | null;
-    const formEl = shadowRoot.getElementById('form') as HTMLFormElement | null;
-    if (inputEl && formEl) {
-      inputEl.value = query;
-      formEl.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    // Active chat state: keep all 5 quick query buttons visible right above the composer
+    chipsEl.classList.add('vp-chips-compact');
+
+    for (let i = 0; i < PERSISTENT_QUICK_CHIPS.length; i++) {
+      const def = PERSISTENT_QUICK_CHIPS[i];
+      const label = targetLang === 'ur' ? def.urLabel : def.enLabel;
+      const existingBtn = shadowRoot.getElementById(def.id) as HTMLButtonElement | null;
+
+      if (existingBtn) {
+        existingBtn.setAttribute('data-zaplix-chip', '1');
+        if (def.id !== 'vp-cod-chip') {
+          existingBtn.setAttribute('data-zaplix-persistent', '1');
+        }
+        if (existingBtn.textContent !== label) {
+          existingBtn.textContent = label;
+        }
+      } else {
+        const btn = document.createElement('button');
+        btn.id = def.id;
+        btn.type = 'button';
+        btn.className = 'chip';
+        btn.setAttribute('data-zaplix-chip', '1');
+        if (def.id !== 'vp-cod-chip') {
+          btn.setAttribute('data-zaplix-persistent', '1');
+        }
+        btn.textContent = label;
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          dispatchQuickChipQuery(shadowRoot, def.urQuery, def.enQuery);
+        });
+        chipsEl.appendChild(btn);
+      }
     }
-  });
-  chipsEl.appendChild(btn);
+  } finally {
+    delete chipsEl.dataset.vpSyncing;
+  }
 }
 
 async function renderUserBubbleInMode(b: HTMLElement, targetLang: WidgetLang) {
@@ -2388,6 +2627,14 @@ export function FloatingWhatsApp({ settings: _settings, onOpenSupportModal }: Fl
               border-top-color: #c7d2fe !important;
             }
 
+            /* MOBILE HOLD-TO-SPEAK MIC PROTECTION (NO LONG-PRESS CONTEXT MENU) */
+            #mic {
+              touch-action: none !important;
+              user-select: none !important;
+              -webkit-user-select: none !important;
+              -webkit-touch-callout: none !important;
+            }
+
             /* INTERACTIVE COMPLAINT REGISTRATION FORM INSIDE AGENT */
             .vp-complaint-form {
               margin-top: 10px !important;
@@ -2470,6 +2717,23 @@ export function FloatingWhatsApp({ settings: _settings, onOpenSupportModal }: Fl
 
             .vp-track-btn:hover {
               opacity: 0.92 !important;
+            }
+
+            /* PERSISTENT QUICK QUERY CHIPS DURING ACTIVE CHAT */
+            #chips.vp-chips-compact {
+              display: flex !important;
+              flex-wrap: wrap !important;
+              gap: 5px !important;
+              padding: 7px 10px 8px !important;
+              border-top: 1px solid rgba(148, 163, 184, 0.25) !important;
+            }
+
+            #chips.vp-chips-compact .chip {
+              font-size: 11.5px !important;
+              padding: 5px 10px !important;
+              line-height: 1.25 !important;
+              white-space: nowrap !important;
+              touch-action: manipulation !important;
             }
           `;
           shadowRoot.appendChild(customStyle);
@@ -2733,7 +2997,7 @@ export function FloatingWhatsApp({ settings: _settings, onOpenSupportModal }: Fl
 
         const submitRecognizedVoiceTranscript = async (transcript: string, lang: WidgetLang) => {
           if (!msgsEl) return;
-          if (chipsContainer) chipsContainer.textContent = '';
+          syncCodChip(shadowRoot);
 
           appendVoiceChatRow(transcript, 'me', lang);
 
@@ -2993,11 +3257,17 @@ export function FloatingWhatsApp({ settings: _settings, onOpenSupportModal }: Fl
           void finalizeMicSpeech(true);
         };
 
+        const onMicContextMenu = (e: Event) => {
+          e.preventDefault();
+          e.stopPropagation();
+        };
+
         if (micBtn) {
           micBtn.addEventListener('pointerdown', onMicPointerDown, { capture: true });
           micBtn.addEventListener('pointermove', onMicPointerMove, { capture: true });
           micBtn.addEventListener('pointerup', onMicPointerUp, { capture: true });
           micBtn.addEventListener('pointercancel', onMicPointerCancel, { capture: true });
+          micBtn.addEventListener('contextmenu', onMicContextMenu, { capture: true });
         }
 
         const langBtn = shadowRoot.getElementById('lang');
@@ -3037,6 +3307,15 @@ export function FloatingWhatsApp({ settings: _settings, onOpenSupportModal }: Fl
         const patchedFetch: typeof window.fetch = (input, init) => {
           try {
             const url = typeof input === 'string' ? input : input instanceof Request ? input.url : '';
+            // Prevent widget.js native say() from playing conflicting audio on top of ZAPLIX Urdu/English TTS
+            if (url.includes('fyp-2jte.vercel.app/api/tts') && !bypassVpTtsPatch && panel?.classList.contains('open')) {
+              return Promise.resolve(
+                new Response(JSON.stringify({}), {
+                  status: 200,
+                  headers: { 'Content-Type': 'application/json' },
+                })
+              );
+            }
             if (
               url.includes('fyp-2jte.vercel.app/api/v1/public/') &&
               init &&
@@ -3093,6 +3372,7 @@ export function FloatingWhatsApp({ settings: _settings, onOpenSupportModal }: Fl
               micBtn.removeEventListener('pointermove', onMicPointerMove, { capture: true });
               micBtn.removeEventListener('pointerup', onMicPointerUp, { capture: true });
               micBtn.removeEventListener('pointercancel', onMicPointerCancel, { capture: true });
+              micBtn.removeEventListener('contextmenu', onMicContextMenu, { capture: true });
             }
             if (recTimerId) clearInterval(recTimerId);
             if (langBtn) langBtn.removeEventListener('click', onLangToggle);
