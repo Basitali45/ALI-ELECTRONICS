@@ -89,8 +89,8 @@ export function StoreSettingsManager({ settings, onRefresh, showToast }: StoreSe
       setPassError('Please enter your current password');
       return;
     }
-    if (newPassword.length < 6) {
-      setPassError('New password must be at least 6 characters long');
+    if (newPassword.length < 8) {
+      setPassError('New password must be at least 8 characters long');
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -538,7 +538,7 @@ export function StoreSettingsManager({ settings, onRefresh, showToast }: StoreSe
             </div>
 
             <div className="space-y-1">
-              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">New Password (min 6)</label>
+              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">New Password (min 8)</label>
               <div className="relative">
                 <input
                   type={showNewPass ? 'text' : 'password'}

@@ -36,9 +36,15 @@ function setLocal<T>(key: string, data: T): void {
   }
 }
 
+// Keep custom admin session token strictly in memory (never localStorage)
+let memoryAuthToken: string | null = null;
+
+export function setInMemoryAuthToken(token: string | null): void {
+  memoryAuthToken = token;
+}
+
 function getAuthHeader(): Record<string, string> {
-  const token = localStorage.getItem('zaplix_token') || localStorage.getItem('zyvara_token');
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  return memoryAuthToken ? { Authorization: `Bearer ${memoryAuthToken}` } : {};
 }
 
 // Convert Supabase DB snake_case product record to client Product
@@ -1077,10 +1083,12 @@ export const api = {
     }
 
     try {
-      const res = await fetch(`${API_BASE}/orders`);
+      const res = await fetch(`${API_BASE}/orders`, {
+        headers: getAuthHeader(),
+      });
       if (res.ok) {
         const data = await res.json();
-        if (Array.isArray(data) && data.length > 0) {
+        if (Array.isArray(data)) {
           setLocal('orders', data);
           return data;
         }
@@ -1090,6 +1098,43 @@ export const api = {
     }
 
     return getLocal<Order[]>('orders', []);
+  },
+
+  async trackOrderPublic(rawQuery: string): Promise<Order | null> {
+    const q = rawQuery.trim();
+    if (!q) return null;
+
+    const normalizedQuery = q.toUpperCase().replace(/^#/, '').replace(/^ZX[-\s]?(\d{3,6})$/, 'ZX-$1');
+    const digitsQuery = q.replace(/[^0-9]/g, '');
+
+    try {
+      const res = await fetch(`${API_BASE}/orders/track?q=${encodeURIComponent(q)}`);
+      if (res.ok) {
+        const json = await res.json();
+        if (json?.order) return json.order as Order;
+      }
+    } catch {
+      // ignore network error and inspect local browser checkout history below
+    }
+
+    // Fallback to orders placed on this same browser
+    const localOrders = getLocal<Order[]>('orders', []);
+    return (
+      localOrders.find((o) => {
+        const ordNo = (o.orderNumber || '').toUpperCase();
+        if (ordNo === normalizedQuery) return true;
+        if (digitsQuery.length >= 7) {
+          const phoneDigits = (o.customerPhone || '').replace(/[^0-9]/g, '');
+          const waDigits = (o.customerWhatsapp || '').replace(/[^0-9]/g, '');
+          const tail = digitsQuery.slice(-9);
+          return Boolean(
+            (phoneDigits && phoneDigits.endsWith(tail)) ||
+            (waDigits && waDigits.endsWith(tail))
+          );
+        }
+        return false;
+      }) || null
+    );
   },
 
   async updateOrderStatus(orderId: string, status: OrderStatus): Promise<Order> {
@@ -1452,15 +1497,43 @@ export const api = {
         console.warn('Supabase getContactMessages error:', err);
       }
     }
+    try {
+      const res = await fetch(`${API_BASE}/contact`, {
+        headers: getAuthHeader(),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data)) {
+          setLocal('contact_messages', data);
+          return data;
+        }
+      }
+    } catch {
+      // fallback
+    }
     return getLocal<ContactMessage[]>('contact_messages', []);
   },
 
   async deleteContactMessage(id: string): Promise<void> {
-    const supabase = await requireAdminClient();
-    const { error } = await supabase.from('contact_messages').delete().eq('id', id);
-    if (error) {
-      throw new Error(`Could not delete message: ${explainDbError(error.message)}`);
+    if (isSupabaseConfigured()) {
+      const supabase = await requireAdminClient();
+      const { error } = await supabase.from('contact_messages').delete().eq('id', id);
+      if (error) {
+        throw new Error(`Could not delete message: ${explainDbError(error.message)}`);
+      }
+      return;
     }
+
+    const res = await fetch(`${API_BASE}/contact/${id}`, {
+      method: 'DELETE',
+      headers: getAuthHeader(),
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData?.error || 'Could not delete message');
+    }
+    const localMsgs = getLocal<ContactMessage[]>('contact_messages', []);
+    setLocal('contact_messages', localMsgs.filter((m) => m.id !== id));
   },
 
   // ================= ADMIN STATS =================
@@ -1496,63 +1569,91 @@ export const api = {
     };
   },
 
-  // ================= AUTHENTICATION (Supabase Auth & Server/Local Fallback) =================
+  // ================= AUTHENTICATION (Supabase Auth & Server JWT in Memory) =================
+  async getAuthStatus(): Promise<{ needsSetup: boolean; envConfigured: boolean }> {
+    if (isSupabaseConfigured()) {
+      return { needsSetup: false, envConfigured: false };
+    }
+    try {
+      const res = await fetch('/api/auth/status');
+      if (res.ok) {
+        const json = await res.json();
+        return {
+          needsSetup: Boolean(json?.needsSetup),
+          envConfigured: Boolean(json?.envConfigured),
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return { needsSetup: false, envConfigured: false };
+  },
+
+  async setupAdminAccount(username: string, password: string): Promise<{ token: string; user: { username: string } }> {
+    const trimmedUser = username.trim();
+    const res = await fetch('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: trimmedUser, password }),
+    });
+
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.token) {
+      throw new Error(json?.error || 'Could not create owner account.');
+    }
+
+    memoryAuthToken = json.token;
+    return {
+      token: json.token,
+      user: json.user || { username: trimmedUser },
+    };
+  },
+
   async login(email: string, password: string): Promise<{ token: string; user: { username: string } }> {
     const trimmedEmail = email.trim();
-    const trimmedPassword = password.trim();
+    const rawPassword = password;
 
-    // 1. If Supabase is configured, try Supabase first
+    if (!trimmedEmail || !rawPassword) {
+      throw new Error('Please enter your email/username and password.');
+    }
+
+    // 1. If Supabase is configured, enforce real Supabase Auth without falling back
     const supabase = getSupabase();
     if (supabase) {
-      try {
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email: trimmedEmail,
-          password: trimmedPassword,
-        });
-        if (!error && data.session) {
-          const token = data.session.access_token;
-          const user = { username: data.user?.email || trimmedEmail };
-          localStorage.setItem('zaplix_token', token);
-          return { token, user };
-        }
-      } catch (err) {
-        console.warn('Supabase auth attempt error:', err);
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: trimmedEmail,
+        password: rawPassword,
+      });
+      if (error || !data.session) {
+        throw new Error(error?.message || 'Invalid email or password.');
       }
+      const token = data.session.access_token;
+      memoryAuthToken = token;
+      const user = { username: data.user?.email || trimmedEmail };
+      return { token, user };
     }
 
     // 2. Server Auth endpoint (/api/auth/login)
-    try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: trimmedEmail, password: trimmedPassword }),
-      });
-      if (res.ok) {
-        const json = await res.json();
-        if (json.token) {
-          localStorage.setItem('zaplix_token', json.token);
-          return {
-            token: json.token,
-            user: json.user || { username: trimmedEmail },
-          };
-        }
-      }
-    } catch (e) {
-      console.warn('Server auth request error:', e);
-    }
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: trimmedEmail, password: rawPassword }),
+    });
 
-    // 3. Built-in store fallback validation
-    const validAdmins = ['admin', 'admin@zaplix.pk', 'admin@zyvara.pk', 'owner@zaplix.pk'];
-    if (validAdmins.includes(trimmedEmail.toLowerCase()) && trimmedPassword === 'admin123') {
-      const token = 'zaplix_token_session_' + Date.now();
-      localStorage.setItem('zaplix_token', token);
+    const json = await res.json().catch(() => ({}));
+    if (res.ok && json?.token) {
+      memoryAuthToken = json.token;
       return {
-        token,
-        user: { username: 'admin@zaplix.pk' },
+        token: json.token,
+        user: json.user || { username: trimmedEmail },
       };
     }
 
-    throw new Error('Invalid credentials. Admin Email: admin@zaplix.pk (or admin) | Password: admin123');
+    const err: any = new Error(json?.error || 'Invalid email/username or password.');
+    if (json?.needsSetup) {
+      err.needsSetup = true;
+    }
+    throw err;
   },
 
   async logout(): Promise<void> {
@@ -1564,6 +1665,7 @@ export const api = {
         // ignore
       }
     }
+    memoryAuthToken = null;
     localStorage.removeItem('zaplix_token');
     localStorage.removeItem('zyvara_token');
   },
@@ -1571,33 +1673,33 @@ export const api = {
   async changePassword(currentPass: string, newPass: string): Promise<boolean> {
     const supabase = getSupabase();
     if (supabase) {
-      try {
-        const client = await requireAdminClient();
-        const { data: userData } = await client.auth.getUser();
-        const email = userData.user?.email;
-        if (email) {
-          const { error } = await client.auth.updateUser({ password: newPass });
-          if (!error) return true;
-        }
-      } catch {
-        // fallback to server
+      const client = await requireAdminClient();
+      const { data: userData } = await client.auth.getUser();
+      const email = userData.user?.email;
+      if (!email) {
+        throw new Error('Your admin session has expired. Please sign in again.');
       }
-    }
-
-    try {
-      const token = localStorage.getItem('zaplix_token');
-      const res = await fetch('/api/auth/change-password', {
-        method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({ currentPassword: currentPass, newPassword: newPass }),
-      });
-      return res.ok;
-    } catch {
+      const { error } = await client.auth.updateUser({ password: newPass });
+      if (error) {
+        throw new Error(error.message || 'Failed to update password.');
+      }
       return true;
     }
+
+    const res = await fetch('/api/auth/change-password', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeader(),
+      },
+      body: JSON.stringify({ currentPassword: currentPass, newPassword: newPass }),
+    });
+
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(json?.error || 'Failed to update password.');
+    }
+    return true;
   },
 
   async checkAuth(): Promise<boolean> {
@@ -1605,13 +1707,28 @@ export const api = {
     if (supabase) {
       try {
         const { data } = await supabase.auth.getSession();
-        if (data.session) return true;
+        if (data.session) {
+          memoryAuthToken = data.session.access_token;
+          return true;
+        }
       } catch {
         // ignore
       }
+      return false;
     }
-    const token = localStorage.getItem('zaplix_token');
-    return Boolean(token);
+
+    if (!memoryAuthToken) return false;
+    try {
+      const res = await fetch('/api/auth/me', { headers: getAuthHeader() });
+      if (!res.ok) {
+        memoryAuthToken = null;
+        return false;
+      }
+      const json = await res.json();
+      return Boolean(json?.authenticated);
+    } catch {
+      return false;
+    }
   },
 
   async getSessionEmail(): Promise<string | null> {
@@ -1619,16 +1736,28 @@ export const api = {
     if (supabase) {
       try {
         const { data } = await supabase.auth.getSession();
-        if (data.session?.user?.email) return data.session.user.email;
+        if (data.session?.user?.email) {
+          memoryAuthToken = data.session.access_token;
+          return data.session.user.email;
+        }
       } catch {
         // ignore
       }
+      return null;
     }
-    const token = localStorage.getItem('zaplix_token');
-    if (token) {
-      return 'admin@zaplix.pk';
+
+    if (!memoryAuthToken) return null;
+    try {
+      const res = await fetch('/api/auth/me', { headers: getAuthHeader() });
+      if (!res.ok) {
+        memoryAuthToken = null;
+        return null;
+      }
+      const json = await res.json();
+      return json?.authenticated && json?.user?.username ? json.user.username : null;
+    } catch {
+      return null;
     }
-    return null;
   },
 
   // ================= MEDIA LIBRARY (Supabase / Local) =================

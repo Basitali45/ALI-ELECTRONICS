@@ -35,14 +35,15 @@ if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-// Session secret
-const JWT_SECRET = process.env.JWT_SECRET || 'zaplix-secret-key-2026';
+// Session secret (ephemeral random fallback in dev/unconfigured runs; never hardcoded)
+const JWT_SECRET = (process.env.JWT_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
 
 export interface StoreData {
   admin: {
     username: string;
     passwordHash: string;
     salt: string;
+    claimed?: boolean;
   };
   settings: StoreSettings;
   homepage: HomepageConfig;
@@ -53,6 +54,24 @@ export interface StoreData {
   inquiries: Inquiry[];
   contactMessages: ContactMessage[];
   orders: Order[];
+}
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const digestB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+function safeEqualHex(hexA: string, hexB: string): boolean {
+  if (!hexA || !hexB || hexA.length !== hexB.length) return false;
+  try {
+    const bufA = Buffer.from(hexA, 'hex');
+    const bufB = Buffer.from(hexB, 'hex');
+    if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  } catch {
+    return false;
+  }
 }
 
 // Password hashing helper
@@ -72,23 +91,84 @@ function generateToken(username: string): string {
   return `${payloadStr}.${signature}`;
 }
 
-function verifyToken(token: string): boolean {
+function decodeVerifiedToken(token: string): { username: string; exp: number } | null {
   try {
     const parts = token.split('.');
-    if (parts.length !== 2) return false;
+    if (parts.length !== 2) return null;
     const [payloadStr, signature] = parts;
     const expectedSig = crypto.createHmac('sha256', JWT_SECRET).update(payloadStr).digest('base64url');
-    if (signature !== expectedSig) return false;
+    if (!safeEqualStrings(signature, expectedSig)) return null;
     const payload = JSON.parse(Buffer.from(payloadStr, 'base64url').toString('utf8'));
-    if (payload.exp < Date.now()) return false;
-    return true;
+    if (!payload || typeof payload.exp !== 'number' || payload.exp < Date.now()) return null;
+    if (typeof payload.username !== 'string' || !payload.username.trim()) return null;
+    return { username: payload.username, exp: payload.exp };
   } catch {
-    return false;
+    return null;
   }
 }
 
-// Initial seed data (ZAPLIX)
-const initialSalt = crypto.randomBytes(16).toString('hex');
+function verifyToken(token: string): boolean {
+  return decodeVerifiedToken(token) !== null;
+}
+
+// Brute-force protection for admin auth endpoints
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_MAX_ATTEMPTS = 10;
+const authAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function getClientIp(req: Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function checkRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const entry = authAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    authAttempts.delete(ip);
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  if (entry.count >= AUTH_MAX_ATTEMPTS) {
+    return { allowed: false, retryAfterSec: Math.ceil((entry.resetAt - now) / 1000) };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function recordFailedAuthAttempt(ip: string): void {
+  const now = Date.now();
+  const entry = authAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    authAttempts.set(ip, { count: 1, resetAt: now + AUTH_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearAuthAttempts(ip: string): void {
+  authAttempts.delete(ip);
+}
+
+function getEnvAdminCredentials(): { envConfigured: boolean; username: string; passcode: string } {
+  const passcode = (process.env.ADMIN_PASSCODE || '').trim();
+  const username = (process.env.ADMIN_USERNAME || '').trim();
+  return {
+    envConfigured: Boolean(passcode),
+    username,
+    passcode,
+  };
+}
+
+function isAdminClaimed(data: StoreData): boolean {
+  return Boolean(
+    data.admin?.claimed &&
+    data.admin?.username &&
+    data.admin?.passwordHash &&
+    data.admin?.salt
+  );
+}
 
 const defaultHomepageConfig: HomepageConfig = {
   "heroHeading": "Shop Smarter. Live Better.",
@@ -473,9 +553,10 @@ const defaultMedia: MediaItem[] = [
 
 const defaultInitialData: StoreData = {
   admin: {
-    username: 'admin',
-    passwordHash: hashPassword('admin123', initialSalt),
-    salt: initialSalt,
+    username: '',
+    passwordHash: '',
+    salt: '',
+    claimed: false,
   },
   settings: defaultSettings,
   homepage: defaultHomepageConfig,
@@ -498,6 +579,19 @@ function readData(): StoreData {
     const content = fs.readFileSync(DATA_FILE, 'utf8');
     const parsed = JSON.parse(content);
     // Ensure all upgraded fields exist
+    if (!parsed.admin) {
+      parsed.admin = { username: '', passwordHash: '', salt: '', claimed: false };
+    } else if (parsed.admin.claimed === undefined) {
+      const legacyDefaultHash =
+        parsed.admin.salt && parsed.admin.passwordHash
+          ? hashPassword('admin123', parsed.admin.salt)
+          : '';
+      if (!parsed.admin.passwordHash || safeEqualHex(parsed.admin.passwordHash, legacyDefaultHash)) {
+        parsed.admin = { username: '', passwordHash: '', salt: '', claimed: false };
+      } else {
+        parsed.admin.claimed = true;
+      }
+    }
     if (!parsed.homepage) parsed.homepage = defaultHomepageConfig;
     if (!parsed.offers) parsed.offers = defaultOffers;
     if (!parsed.media) parsed.media = defaultMedia;
@@ -542,33 +636,140 @@ function requireAdmin(req: Request, res: Response, next: NextFunction) {
 // ==================== API ROUTES ====================
 
 // --- AUTH ---
-app.post('/api/auth/login', (req: Request, res: Response) => {
-  const { username, password } = req.body;
-  if (!username || !password) {
-    return res.status(400).json({ error: 'Username and password are required' });
+app.get('/api/auth/status', (_req: Request, res: Response) => {
+  const { envConfigured } = getEnvAdminCredentials();
+  const data = readData();
+  const claimed = isAdminClaimed(data);
+  res.json({
+    needsSetup: !envConfigured && !claimed,
+    envConfigured,
+  });
+});
+
+app.post('/api/auth/setup', (req: Request, res: Response) => {
+  const ip = getClientIp(req);
+  const limit = checkRateLimit(ip);
+  if (!limit.allowed) {
+    return res.status(429).json({
+      error: `Too many attempts. Please wait ${Math.max(1, Math.ceil(limit.retryAfterSec / 60))} minute(s) and try again.`,
+    });
+  }
+
+  const { envConfigured } = getEnvAdminCredentials();
+  if (envConfigured) {
+    return res.status(403).json({
+      error: 'Owner credentials are configured via server environment secrets.',
+    });
   }
 
   const data = readData();
-  const inputHash = hashPassword(password, data.admin.salt);
+  if (isAdminClaimed(data)) {
+    return res.status(403).json({
+      error: 'Owner account is already set up. Please sign in with your credentials.',
+    });
+  }
 
-  const normalizedInput = username.trim().toLowerCase();
-  const validAdminUser = 
-    normalizedInput === data.admin.username.toLowerCase() ||
-    normalizedInput === 'admin@zaplix.pk' ||
-    normalizedInput === 'admin@zyvara.pk' ||
-    normalizedInput === 'owner@zaplix.pk' ||
-    normalizedInput === 'admin';
+  const { username, password } = req.body || {};
+  const trimmedUsername = typeof username === 'string' ? username.trim() : '';
+  const rawPassword = typeof password === 'string' ? password : '';
 
-  if (validAdminUser && inputHash === data.admin.passwordHash) {
+  if (trimmedUsername.length < 3 || trimmedUsername.length > 100) {
+    recordFailedAuthAttempt(ip);
+    return res.status(400).json({ error: 'Owner email or username must be between 3 and 100 characters.' });
+  }
+  if (rawPassword.length < 8 || rawPassword.length > 128) {
+    recordFailedAuthAttempt(ip);
+    return res.status(400).json({ error: 'Owner password must be at least 8 characters long.' });
+  }
+
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = hashPassword(rawPassword, salt);
+  data.admin = {
+    username: trimmedUsername,
+    passwordHash,
+    salt,
+    claimed: true,
+  };
+  writeData(data);
+  clearAuthAttempts(ip);
+
+  const token = generateToken(trimmedUsername);
+  return res.status(201).json({
+    success: true,
+    token,
+    user: { username: trimmedUsername },
+  });
+});
+
+app.post('/api/auth/login', (req: Request, res: Response) => {
+  const ip = getClientIp(req);
+  const limit = checkRateLimit(ip);
+  if (!limit.allowed) {
+    return res.status(429).json({
+      error: `Too many failed login attempts. Please try again in ${Math.max(1, Math.ceil(limit.retryAfterSec / 60))} minute(s).`,
+    });
+  }
+
+  const { username, password } = req.body || {};
+  const trimmedUsername = typeof username === 'string' ? username.trim() : '';
+  const rawPassword = typeof password === 'string' ? password : '';
+
+  if (!trimmedUsername || !rawPassword) {
+    return res.status(400).json({ error: 'Username/email and password are required' });
+  }
+
+  const { envConfigured, username: envUsername, passcode: envPasscode } = getEnvAdminCredentials();
+
+  // 1. Environment-configured owner credentials take precedence when ADMIN_PASSCODE is set
+  if (envConfigured) {
+    const passValid = safeEqualStrings(rawPassword, envPasscode);
+    const userValid = envUsername
+      ? safeEqualStrings(trimmedUsername.toLowerCase(), envUsername.toLowerCase())
+      : trimmedUsername.length >= 3;
+
+    if (userValid && passValid) {
+      clearAuthAttempts(ip);
+      const activeUser = envUsername || trimmedUsername;
+      const token = generateToken(activeUser);
+      return res.json({
+        success: true,
+        token,
+        user: { username: activeUser },
+      });
+    }
+
+    recordFailedAuthAttempt(ip);
+    return res.status(401).json({ error: 'Invalid email/username or password' });
+  }
+
+  // 2. First-run claimed owner credentials stored as scrypt hash + salt
+  const data = readData();
+  if (!isAdminClaimed(data)) {
+    return res.status(403).json({
+      error: 'Owner account setup is required before signing in.',
+      needsSetup: true,
+    });
+  }
+
+  const userMatches = safeEqualStrings(
+    trimmedUsername.toLowerCase(),
+    data.admin.username.toLowerCase()
+  );
+  const inputHash = hashPassword(rawPassword, data.admin.salt);
+  const passMatches = safeEqualHex(inputHash, data.admin.passwordHash);
+
+  if (userMatches && passMatches) {
+    clearAuthAttempts(ip);
     const token = generateToken(data.admin.username);
     return res.json({
       success: true,
       token,
-      user: { username: 'admin@zaplix.pk' }
+      user: { username: data.admin.username },
     });
   }
 
-  return res.status(401).json({ error: 'Invalid username or password' });
+  recordFailedAuthAttempt(ip);
+  return res.status(401).json({ error: 'Invalid email/username or password' });
 });
 
 app.get('/api/auth/me', (req: Request, res: Response) => {
@@ -577,28 +778,40 @@ app.get('/api/auth/me', (req: Request, res: Response) => {
     return res.status(401).json({ authenticated: false });
   }
   const token = authHeader.substring(7);
-  if (verifyToken(token)) {
-    const data = readData();
-    return res.json({ authenticated: true, user: { username: data.admin.username } });
+  const decoded = decodeVerifiedToken(token);
+  if (decoded) {
+    return res.json({ authenticated: true, user: { username: decoded.username } });
   }
   return res.status(401).json({ authenticated: false });
 });
 
 app.post('/api/auth/change-password', requireAdmin, (req: Request, res: Response) => {
-  const { currentPassword, newPassword } = req.body;
-  if (!currentPassword || !newPassword || newPassword.length < 6) {
-    return res.status(400).json({ error: 'New password must be at least 6 characters' });
+  const { envConfigured } = getEnvAdminCredentials();
+  if (envConfigured) {
+    return res.status(400).json({
+      error: 'Admin passcode is managed via server environment configuration (ADMIN_PASSCODE).',
+    });
+  }
+
+  const { currentPassword, newPassword } = req.body || {};
+  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string' || newPassword.length < 8) {
+    return res.status(400).json({ error: 'New password must be at least 8 characters long' });
   }
 
   const data = readData();
+  if (!isAdminClaimed(data)) {
+    return res.status(400).json({ error: 'Owner account has not been configured yet' });
+  }
+
   const currentHash = hashPassword(currentPassword, data.admin.salt);
-  if (currentHash !== data.admin.passwordHash) {
+  if (!safeEqualHex(currentHash, data.admin.passwordHash)) {
     return res.status(400).json({ error: 'Current password is incorrect' });
   }
 
   const newSalt = crypto.randomBytes(16).toString('hex');
   data.admin.salt = newSalt;
   data.admin.passwordHash = hashPassword(newPassword, newSalt);
+  data.admin.claimed = true;
   writeData(data);
 
   return res.json({ success: true, message: 'Password updated successfully' });
@@ -1290,7 +1503,63 @@ app.delete('/api/contact/:id', requireAdmin, (req: Request, res: Response) => {
 });
 
 // --- ORDERS ---
-app.get('/api/orders', (_req: Request, res: Response) => {
+app.get('/api/orders/track', (req: Request, res: Response) => {
+  const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  if (!rawQuery || rawQuery.length < 3) {
+    return res.status(400).json({ error: 'Please provide an Order ID or registered phone number.' });
+  }
+
+  const normalizedOrder = rawQuery.toUpperCase().replace(/^#/, '').replace(/^ZX[-\s]?(\d{3,6})$/, 'ZX-$1');
+  const digitsQuery = rawQuery.replace(/[^0-9]/g, '');
+  const data = readData();
+  const orders = data.orders || [];
+
+  const matched = orders.find((o) => {
+    const ordNo = (o.orderNumber || '').toUpperCase();
+    if (ordNo && ordNo === normalizedOrder) return true;
+    if (digitsQuery.length >= 7) {
+      const phoneDigits = (o.customerPhone || '').replace(/[^0-9]/g, '');
+      const waDigits = (o.customerWhatsapp || '').replace(/[^0-9]/g, '');
+      const tail = digitsQuery.slice(-9);
+      return Boolean(
+        (phoneDigits && phoneDigits.endsWith(tail)) ||
+        (waDigits && waDigits.endsWith(tail))
+      );
+    }
+    return false;
+  });
+
+  if (!matched) {
+    return res.status(404).json({ error: 'Order not found' });
+  }
+
+  // Return sanitized order tracking projection (mask phone, omit street address)
+  const rawPhone = String(matched.customerPhone || '');
+  const maskedPhone = rawPhone.length > 4
+    ? `${rawPhone.slice(0, 2)}**-***${rawPhone.slice(-4)}`
+    : rawPhone;
+
+  return res.json({
+    order: {
+      id: matched.id,
+      orderNumber: matched.orderNumber,
+      customerName: matched.customerName,
+      customerPhone: maskedPhone,
+      customerAddress: '',
+      city: matched.city,
+      paymentMethod: matched.paymentMethod,
+      status: matched.status,
+      totalAmount: matched.totalAmount,
+      deliveryCharges: matched.deliveryCharges,
+      discount: matched.discount,
+      subtotal: matched.subtotal,
+      createdAt: matched.createdAt,
+      items: matched.items || [],
+    },
+  });
+});
+
+app.get('/api/orders', requireAdmin, (_req: Request, res: Response) => {
   const data = readData();
   res.json(data.orders || []);
 });

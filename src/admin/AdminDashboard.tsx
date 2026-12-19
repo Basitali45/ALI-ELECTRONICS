@@ -63,7 +63,7 @@ export type AdminTab =
   | 'security';
 
 export function AdminDashboard({ initialSettings, onClose, onRefreshData }: AdminDashboardProps) {
-  const { logout } = useAuth();
+  const { isAuthenticated, logout } = useAuth();
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -90,8 +90,14 @@ export function AdminDashboard({ initialSettings, onClose, onRefreshData }: Admi
   const [passwordSuccess, setPasswordSuccess] = useState(false);
 
   useEffect(() => {
+    if (!isAuthenticated) {
+      onClose();
+      return;
+    }
     loadAllData();
-  }, []);
+  }, [isAuthenticated]);
+
+  if (!isAuthenticated) return null;
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -144,8 +150,8 @@ export function AdminDashboard({ initialSettings, onClose, onRefreshData }: Admi
     setPasswordError('');
     setPasswordSuccess(false);
 
-    if (newPassword.length < 6) {
-      setPasswordError('Password must be at least 6 characters');
+    if (newPassword.length < 8) {
+      setPasswordError('Password must be at least 8 characters');
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -613,7 +619,7 @@ export function AdminDashboard({ initialSettings, onClose, onRefreshData }: Admi
 
                   <div>
                     <label className="font-semibold block mb-1 text-slate-700 dark:text-slate-300">
-                      New Password (minimum 6 characters)
+                      New Password (minimum 8 characters)
                     </label>
                     <div className="relative">
                       <input

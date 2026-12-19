@@ -1737,11 +1737,10 @@ async function lookupLocalOrder(orderNumberQuery: string): Promise<TrackedOrderR
   const normalized = orderNumberQuery.toUpperCase().replace(/^ZX\s*-?\s*/, 'ZX-');
 
   try {
-    const res = await fetch('/api/orders');
+    const res = await fetch(`/api/orders/track?q=${encodeURIComponent(normalized)}`);
     if (res.ok) {
-      const list = (await res.json()) as TrackedOrderRecord[];
-      const match = list.find((o) => o.orderNumber?.toUpperCase() === normalized);
-      if (match) return match;
+      const json = (await res.json()) as { order?: TrackedOrderRecord };
+      if (json?.order) return json.order;
     }
   } catch {
     // ignore network errors and fallback to browser cache

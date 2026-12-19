@@ -338,7 +338,7 @@ function MainContent() {
         }}
       />
 
-      {isAdminDashboardOpen && (
+      {isAdminDashboardOpen && isAuthenticated && (
         <AdminDashboard
           initialSettings={settings}
           onClose={() => setIsAdminDashboardOpen(false)}

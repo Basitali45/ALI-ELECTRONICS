@@ -1,8 +1,9 @@
 {
   "admin": {
-    "username": "admin",
-    "passwordHash": "0cbf305c8a20c56ab3840f7cd246e611ce5bf126a3ff865d8eb5890c98c11c851344889fda086c4ef356264f6c9f835ab0c0851afc073a1e84bc323b5565842e",
-    "salt": "38411538233a18920d20af28483d63d1"
+    "username": "",
+    "passwordHash": "",
+    "salt": "",
+    "claimed": false
   },
   "settings": {
     "businessName": "ZAPLIX",
@@ -380,5 +381,6 @@
     }
   ],
   "inquiries": [],
-  "contactMessages": []
+  "contactMessages": [],
+  "orders": []
 }

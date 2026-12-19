@@ -133,27 +133,10 @@ export function TrackOrderModal({
     setUiLang(language);
   }, [language]);
 
-  const fetchAllOrders = useCallback(async (): Promise<Order[]> => {
-    const localOrders = loadMergedOrdersFallback();
-    try {
-      const remoteOrders = await api.getOrders();
-      const byOrderNo = new Map<string, Order>();
-      for (const ord of remoteOrders) {
-        if (ord?.orderNumber) {
-          byOrderNo.set(ord.orderNumber.toUpperCase(), ord);
-        }
-      }
-      for (const ord of localOrders) {
-        if (ord?.orderNumber && !byOrderNo.has(ord.orderNumber.toUpperCase())) {
-          byOrderNo.set(ord.orderNumber.toUpperCase(), ord);
-        }
-      }
-      return Array.from(byOrderNo.values()).sort(
-        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-      );
-    } catch {
-      return localOrders;
-    }
+  const getLocalRecentOrders = useCallback((): Order[] => {
+    return loadMergedOrdersFallback().sort(
+      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+    );
   }, []);
 
   const performLookup = useCallback(
@@ -170,29 +153,15 @@ export function TrackOrderModal({
 
       setLoading(true);
       setErrorMsg(null);
-      setSearchedQuery(trimmed || presetOrder?.orderNumber || '');
+      const searchTarget = trimmed || presetOrder?.orderNumber || '';
+      setSearchedQuery(searchTarget);
 
       try {
-        const allOrders = await fetchAllOrders();
-        setRecentOrders(allOrders.slice(0, 3));
+        const localOrders = getLocalRecentOrders();
+        setRecentOrders(localOrders.slice(0, 3));
 
-        const normalizedQuery = normalizeOrderNumber(trimmed || presetOrder?.orderNumber || '');
-        const digitsQuery = (trimmed || '').replace(/[^0-9]/g, '');
-
-        const match =
-          allOrders.find((o) => {
-            const ordNo = (o.orderNumber || '').toUpperCase();
-            if (ordNo === normalizedQuery) return true;
-            if (digitsQuery.length >= 7) {
-              const phoneDigits = (o.customerPhone || '').replace(/[^0-9]/g, '');
-              const waDigits = (o.customerWhatsapp || '').replace(/[^0-9]/g, '');
-              return (
-                (phoneDigits && phoneDigits.endsWith(digitsQuery.slice(-9))) ||
-                (waDigits && waDigits.endsWith(digitsQuery.slice(-9)))
-              );
-            }
-            return false;
-          }) || presetOrder || null;
+        const normalizedQuery = normalizeOrderNumber(searchTarget);
+        const match = (await api.trackOrderPublic(searchTarget)) || presetOrder || null;
 
         if (match) {
           setTrackedOrder(match);
@@ -221,7 +190,7 @@ export function TrackOrderModal({
         setLoading(false);
       }
     },
-    [fetchAllOrders, uiLang]
+    [getLocalRecentOrders, uiLang]
   );
 
   useEffect(() => {
@@ -246,11 +215,11 @@ export function TrackOrderModal({
       setErrorMsg(null);
       setSearchedQuery('');
       setQuery('');
-      void fetchAllOrders().then((list) => setRecentOrders(list.slice(0, 3)));
+      setRecentOrders(getLocalRecentOrders().slice(0, 3));
     }
 
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, initialOrderId, initialOrder, onClose, performLookup, fetchAllOrders]);
+  }, [isOpen, initialOrderId, initialOrder, onClose, performLookup, getLocalRecentOrders]);
 
   if (!isOpen) return null;
 

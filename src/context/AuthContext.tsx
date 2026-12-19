@@ -7,6 +7,7 @@ interface AuthContextType {
   user: { username: string } | null;
   loading: boolean;
   login: (username: string, password: string) => Promise<void>;
+  setupOwner: (username: string, password: string) => Promise<void>;
   logout: () => void;
 }
 
@@ -18,13 +19,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState<boolean>(true);
 
   useEffect(() => {
-    // Remove stale tokens left by the old localStorage-based login
-    localStorage.removeItem('zyvara_token');
+    // Scrub legacy insecure tokens from localStorage
+    localStorage.removeItem('zaplix_token');
     localStorage.removeItem('zyvara_token');
 
     checkCurrentAuth();
 
-    // Keep UI in sync with the real Supabase session (expiry, logout in another tab, refresh)
+    // Keep UI in sync with Supabase session if configured
     const supabase = getSupabase();
     if (!supabase) return;
     const { data } = supabase.auth.onAuthStateChange((_event, session) => {
@@ -58,6 +59,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(data.user);
   }
 
+  async function setupOwner(username: string, password: string) {
+    const data = await api.setupAdminAccount(username, password);
+    setIsAuthenticated(true);
+    setUser(data.user);
+  }
+
   async function logout() {
     await api.logout();
     setIsAuthenticated(false);
@@ -65,7 +72,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ isAuthenticated, user, loading, login, logout }}>
+    <AuthContext.Provider value={{ isAuthenticated, user, loading, login, setupOwner, logout }}>
       {children}
     </AuthContext.Provider>
   );
@@ -76,6 +83,7 @@ const defaultAuthContext: AuthContextType = {
   user: null,
   loading: false,
   login: async () => {},
+  setupOwner: async () => {},
   logout: () => {},
 };
 
